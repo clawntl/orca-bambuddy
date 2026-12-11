@@ -528,26 +528,34 @@ One-time setup:
    `ORCACLOUD_PUBLISH` to `true` (GitHub: Settings > Secrets and variables > Actions >
    Variables). No secrets are needed: the workflow authenticates with GitHub's OIDC token.
 
-Each release:
+Each release, the simplest way: **Actions > Release > Run workflow** on GitHub, on the default
+branch. Pick the version step from the last release tag:
 
-1. Bump `__version__` in `src/orca_bambuddy/orca_adapter.py` (higher than the version on
-   OrcaCloud) and push.
-2. Start the release, one of three ways:
-   - **Actions > Release > Run workflow** on GitHub, on the default branch. It releases the
-     version in `__version__`: tags the branch's latest commit as `v<version>` and creates the
-     release. Type release notes in the form, or leave it empty for notes generated from the
-     pull requests and commits since the last release. It stops if that version is already
-     released.
-   - Push the tag: `git tag v0.6.0 && git push origin v0.6.0`. The release gets generated notes.
-   - Publish the release yourself, with your own notes, in the GitHub UI or with
-     `gh release create v0.6.0 --notes "..."`.
+| Step | From v0.5.2 |
+|---|---|
+| patch (default) | v0.5.3 |
+| minor | v0.6.0 |
+| major | v1.0.0 |
+| current | `__version__` as it is, for a version you already set by hand |
 
-   Each version is released once, whichever way.
-3. `.github/workflows/release.yml` runs the tests, checks the tag against `__version__`, creates
-   the release unless you published it, attaches `orca_bambuddy_any.whl` to it, and, with
-   `ORCACLOUD_PUBLISH` set, uploads it to OrcaCloud as the new version. The release notes become
-   the OrcaCloud changelog. A tag that does not match `__version__` fails before anything is
-   created.
+The run writes the version to `__version__` in `src/orca_bambuddy/orca_adapter.py`, commits
+*Release X.Y.Z* to the branch, and releases that commit. Type release notes in the form, or
+leave the field empty for notes generated from the pull requests and commits since the last
+release. It stops without changing anything when the version is already released, when the step
+would go below a `__version__` you set by hand (pick *current* then), or when the branch got new
+commits during the run.
+
+The other ways need `__version__` bumped and pushed first (higher than the version on OrcaCloud):
+
+- Push the tag: `git tag v0.6.0 && git push origin v0.6.0`. The release gets generated notes.
+- Publish the release yourself, with your own notes, in the GitHub UI or with
+  `gh release create v0.6.0 --notes "..."`.
+
+Each version is released once, whichever way. `.github/workflows/release.yml` runs the tests, checks the tag against `__version__`, creates
+the release unless you published it, attaches `orca_bambuddy_any.whl` to it, and, with
+`ORCACLOUD_PUBLISH` set, uploads it to OrcaCloud as the new version. The release notes become
+the OrcaCloud changelog. A tag that does not match `__version__` fails before anything is
+created.
 
 Without the GitHub connection, update the listing by hand: **Edit plugin**, replace the file,
 bump the version, add the changelog.

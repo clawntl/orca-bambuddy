@@ -439,6 +439,27 @@ so the plugin is not presented as an official product of either.
 | `DELETE /library/files/{id}` | library:delete (Manage Library) | drop a just-uploaded duplicate |
 | `POST /queue/` | queue:create (Manage Queue) | queue item: `library_file_id`, `printer_id` or `target_model`, `manual_start`, `plate_id`, print options, `ams_mapping` |
 | `GET /queue/{id}` | queue:read (Read Status) | milestones: pending / printing / completed / failed / cancelled / skipped |
+| `GET /queue/?status=` | queue:read | the Queue page: `printing`, then `pending` (1.2.5.7 filters on one status only) |
+| `GET /queue/history?offset=&limit=&sort_by=date` | queue:read | History page, `{items, total}`; **1.3 only** (on 1.2.5.7 the path reaches `/queue/{item_id}`: 422) |
+| `POST /queue/{id}/start`, `/cancel`, `/stop` | queue:update_own or _all (Manage Queue) | queue controls; ownership is `created_by_id`, the key owner's id from `/auth/me` |
+| `PATCH /queue/{id}` | queue:update_own or _all | move to another printer: `printer_id` or `target_model`, slot mapping cleared, `manual_start` true |
+| `POST /queue/reorder` `{items: [{id, position}]}` | queue:update_all | move up / down |
+| `POST /queue/printer/{id}/resume`, `/queue/model/{model}/resume` | queue:update_all | release items held by `require_previous_success`; by model **1.3 only** |
+| `GET /archives/{id}` | archives:read | before *Print again*: the source still exists |
+| `GET /library/files/{id}/plate-thumbnail/{plate}`, `/thumbnail`; `/archives/{id}/thumbnail` | library:read / archives:read | queue pictures, through the API with the key; PNG/JPEG/WebP, at most 512 KB |
+| `GET /library/folders` | library:read | upload folders; a tree (`FolderTreeItem.children`); read-only external folders left out |
+| `POST /library/files?folder_id=` | library:upload | upload into a folder |
+| `POST /printers/{id}/clear-plate` | printers:clear_plate (**Control Printer**) | *Plate is clear* |
+| `GET /settings/ui-preferences` (fallback `GET /settings/`) | none / settings:read | `require_plate_clear`: offer *Plate is clear* only when Bambuddy holds the queue for it |
+| `GET /smart-plugs/by-printer/{id}`, `GET /smart-plugs/{id}/status` | smart_plugs:read (Read Status) | the printer's plug, state and `energy.power`; only display fields go to the page (the configuration can hold credentials) |
+| `POST /smart-plugs/{id}/control` `{action: on\|off}` | smart_plugs:control (**Control Printer**) | switch; only the plug assigned to the printer, never while it prints; Tasmota and Home Assistant switches only (MQTT plugs only report) |
+| `GET /settings/ui-flags` | any signed-in key | `billing_enabled` |
+| `GET /finance/cost-centers/mine` | none on 1.2.5.7, queue:create on 1.3.2 | cost centres the key may print against (`is_active`, `can_print`); with billing on, a queue item without `cost_center_id` is refused |
+
+All of these exist in Bambuddy 1.2.5.7 and 1.3.2 except where marked. Every write is one request,
+never retried; the page sends a request id, so a double click does not send it twice, and each
+write checks again first (the item still offers the control, the queue order is the one shown,
+the plug is the printer's own). These rules follow BamDock (see "BamDock" below).
 
 ### Mapping of the three actions
 
@@ -501,6 +522,86 @@ Verified in the AppImage against Bambuddy 1.2.5.7:
 
 On the wire it is checked by the unit tests only; there was no real proxy to test against.
 
+### BamDock
+
+BamDock 0.5.0 (OrcaCloud plugin 3c772388-..., MIT, "BamDock contributors") is a fork of this
+plugin's 0.5.0 with its own ids (`bamdock`), so both can be installed. Ported from it, reworked:
+the queue controls and their checks (`queue_workflow.py`, `dock.py` -> `control.py`), the smart
+plug view and switch (`smart_plugs.py`), cost centres and `auto_off_after` (`service.py`,
+`bambuddy.py`), and the per-nozzle printer presets (`printer_profiles.py` -> `printer_presets.py`,
+much simpler: fixed names, no naming editor, no legacy bundle migration). Not ported: its React UI,
+the OrcaCloud update check, the German translation, the onboarding that imports this plugin's
+settings. Credits in NOTICE and the README.
+
+### Printer presets for the nozzle switch
+
+`PresetBundle::get_similar_printer_preset` (same in 2.5.0-alpha and 2.5.3), called when the
+sidebar's nozzle diameter changes: it takes the selected preset's alias, replaces the old
+`printer_variant` in it with the new one, and selects the preset of that name and the same
+`printer_model`; failing that, the first preset (by name) of that model and variant, which is the
+system preset. A user printer preset's alias is its bare name
+(`PresetCollection::set_custom_preset_alias`, in alpha, beta, rc and 2.5.3). So "Bambu Lab P1S 0.4
+nozzle - Bambuddy" switches to "Bambu Lab P1S 0.6 nozzle - Bambuddy" when that exists.
+
+BBL's system printer presets are all named "<printer_model> <size> nozzle" (2.5.3 profiles; the
+"... template ..." files are not instantiated). The file the plugin writes to
+`<data_dir>/user/<id>/machine/<name>.json`: `from: User`, `inherits`, `is_custom_defined: "0"`,
+`name`, `printer_settings_id`, `printer_agent: bambuddy`, `version: 2.5.0.0`. The folder scan
+refuses a file without a parseable `version` (`PresetCollection::load_presets`); a missing `.info`
+is repaired for unsynced user presets. The preset folder is found from `Preset.file` of the user's
+own presets, else "default" when `app_info()` reports no Orca Cloud and no Bambu account. The
+files are written on the UI thread inside `data_dir()`, a global allowed root, and loaded at the
+next start: the 2.5.0-alpha API has no user-preset reload (`bundles.reload_local` reloads a local
+bundle only). Created names are kept in `state.json`; *Remove* deletes only those still byte-for-
+content equal to what was written.
+
+### Device (Web) for Bambuddy presets
+
+With printer agents on, `MainFrame::show_device` always shows the native Device tab and adds a
+"Device (Web)" `PrinterWebView` next to it when `!PresetBundle::use_bbl_device_tab()`. For a Bambu
+preset that is false once `bbl_use_printhost` is on (`use_bbl_network()` false) and
+`print_host_webui` is set. `MainFrame::load_printer_url()` (called from `Plater::on_config_change`
+in the agents branch) loads `PrintHost::get_print_host_webui`, the webui when set. Same code in
+2.5.0-alpha, beta, rc, 2.5.0, 2.5.2 and 2.5.3 (`want_web_device_tab`). `PrinterWebView` adds no
+plugin scripts or styles; it does add `printhost_apikey` as `X-API-Key` to every `fetch` of the
+page, so the plugin never sets that key. Both options are printer preset options
+(`s_Preset_printer_options`), so the plugin's "- Bambuddy" presets carry them; the physical
+printer dialog, their only editor, is unreachable with agents on (`m_printer_connect` hidden).
+
+Every other reader of the flags, grepped in the 2.5.3 source: Print/Send and the print dialog
+branch on `use_bbl_network() || use_printer_agents` (`Plater.cpp`, `MainFrame.cpp`), so the agent
+path is unchanged; `print_host` stays empty, so `load_printer_url` does not fall back to the
+device IP. One difference: with `use_bbl_network()` false the sidebar shows the filament sync
+button only when `agent->get_filament_sync_mode() != none` (`Plater::on_config_change`), and the
+base `IPrinterAgent` answers none. The agent now answers `Subscription`, as `BBLPrinterAgent` does
+(binding `orca.printer_agent.FilamentSyncMode`, same in all four releases); with it the sidebar's
+AMS list follows the agent's pushes (`GUI_App` LAN message handler,
+`DeviceManager::OnSelectedMachineChanged`).
+
+### Why Bambuddy's web UI is not in a plugin tab
+
+0.6.0 development had a second `PagesPluginCapabilityBase` ("Bambuddy web"); it was removed in
+favour of Device (Web), at the user's request (2026-12-11). What was learned:
+
+- Every web view of a plugin tab gets three document-start user scripts (`WebPanel::WebPanel`,
+  2.5.3): the theme variables, the bridge, and `WebViewHostDialog::element_defaults_user_script`,
+  a `<style>` with unlayered element rules (`html,body{font-size:13px}`,
+  `button{background:var(--orca-accent)...}`, inputs, tables, scrollbars). They run in every
+  top-level document of the tab, other sites included, and `WebPanel::on_load_event` re-applies
+  the theme to them. Bambuddy's Tailwind rules sit in cascade layers, which lose to unlayered
+  rules: navigated to directly, Bambuddy showed teal buttons and everything at 13px rem.
+- `document_start_injector` returns in frames (`if(window.top!==window.self)return;`), so a
+  framed Bambuddy keeps its look. Bambuddy refuses frames (`X-Frame-Options: SAMEORIGIN`,
+  `frame-ancestors 'none'`) unless `TRUSTED_FRAME_ORIGINS` lists http(s) origins (`main.py`,
+  1.2.5.7 and 1.3.2); the tab's own page has a `file:` or opaque origin, so the plugin served the
+  frame's parent from a fixed 127.0.0.1 port, which the user listed there. That worked (checked by
+  the user on Windows), but needed a Bambuddy setting and a local server.
+- A plugin cannot hide, remove or select its own tab: tabs follow the capability's enabled state,
+  which only the Plugins dialog changes (`PluginManager::set_capability_enabled`, no Python
+  binding), and `orca.host.ui` has no tab functions (2.5.3).
+- On Windows `HTTPServer` sets `SO_REUSEADDR`, which lets another socket bind the same port; a
+  server on a fixed port needs `SO_EXCLUSIVEADDRUSE`. (The camera relay uses a random port.)
+
 ## Gaps and workarounds
 
 | Gap (OrcaSlicer 2.5.0-alpha) | Workaround |
@@ -518,7 +619,7 @@ On the wire it is checked by the unit tests only; there was no real proxy to tes
 
 ## Verification log
 
-Automated (`python3 -m unittest discover -s tests`): 174 tests, 6 of them live tests that skip
+Automated (`python3 -m unittest discover -s tests`): 211 tests, 6 of them live tests that skip
 without `BAMBUDDY_TEST_URL`. They cover:
 - the REST client against a scripted HTTP server: headers, every error class including Cloudflare
   redirect, 403 and 413, timeouts, refused connections, multipart streaming, cancel, camera token
@@ -690,3 +791,53 @@ and slot presets, A1 reports `OFvgE0Zh` (Elegoo PLA) and the other slots are unc
 installed, Sync filaments selected *Elegoo PLA @System* for A1 (Elegoo exists only in
 OrcaFilamentLibrary; the SUNLU slots select BBL's own copies, *SUNLU PLA Matte @BBL X1C*,
 whose `compatible_printers` include the P1S).
+
+Tab redesign, queue, plate, power, send choices, printer presets and the web tab (2026-12-11),
+`feat/tab-redesign`. Unit tests (`test_control.py`, 32): the control rules per permission and
+owner, every queue write against a scripted Bambuddy (start, cancel with confirmation, a repeated
+request id sent once, reorder with a stale order and a split batch refused, move to a printer of
+another model refused, retry copying the options without `nozzle_mapping`, history on 1.2.x),
+printer cards with slots, plate and plug (plug credentials not passed to the page), power off
+refused while printing and for another plug, nothing offered without permissions, folders as a
+tree without read-only ones, cost centres, a server without billing, folder, cost centre and
+power off reaching the upload and the queue item, the Print/Send dialog forced when billing needs
+a cost centre, the slot names, and the preset plan, write, states and removal (edited ones kept).
+The page scripts pass `node --check`. Endpoints and permissions checked in the Bambuddy source
+(v1.2.5.7, v1.3.2), the preset lookup in the OrcaSlicer source (alpha, beta, rc, 2.5.3). Fixed on
+the way: the agent's Config page script had a raw line break inside a JavaScript string (the
+`"\n"` of a non-raw Python string), so that page did not run its script. Not yet checked in
+OrcaSlicer or against a live Bambuddy.
+
+Bambuddy web tab in OrcaSlicer (2026-12-11), reported by the user on Windows, OrcaSlicer 2.5.3,
+Bambuddy 1.3.2: the tab's `no-cors` check failed, *Open here anyway* showed Bambuddy, but restyled
+(teal buttons, smaller text). Cause and the framed page: see "Why Bambuddy's web UI is not in a plugin tab". Unit tests
+(`test_web_frame.py`, 11): the frame policy for Bambuddy's default and trusted headers, the local
+page (frame markup escaped, CSP, wrong Host and paths refused, closing), and the service (not
+trusted, trusted, port taken, Bambuddy unreachable). Not yet checked in OrcaSlicer.
+
+Device (Web) (2026-12-11), asked for by the user. From the source as above; unit tests: presets
+written with the web UI keys and without a print host or API key, 0.6.0 presets and presets for
+another address shown as "update" and rewritten, edited ones left alone, removal of presets with
+any address, the agent's sync mode. Not yet checked in OrcaSlicer: that the tab appears and loads
+Bambuddy, and that the filament sync button stays.
+
+Device (Web) in OrcaSlicer 2.5.3 on Windows (2026-12-11), by the user: with a "- Bambuddy" preset
+selected the Device (Web) tab appears next to Device and loads Bambuddy; that Bambuddy uses HTTPS
+with a certificate of a private CA, so WebView2 first showed NET::ERR_CERT_AUTHORITY_INVALID
+(continuing worked). The plugin's own CA file setting does not reach OrcaSlicer's web views, which
+use the OS store; Setup now says so when the URL is https with a CA file or checks off. The
+Bambuddy web tab, with TRUSTED_FRAME_ORIGINS set, showed Bambuddy with its own look. Filament sync
+with the P1S switched off said "connected, but no filament system": `Sidebar::sync_ams_list` shows
+NO_FILAMENT_SYSTEM when the list is empty while `MachineObject::is_connected()` (a push within
+DISCONNECT_TIMEOUT) holds, and the agent keeps pushing an OFFLINE status without AMS while Bambuddy
+reports the printer offline. The user had synced with the P1S off before; the difference is
+Bambuddy, restarted in between to set TRUSTED_FRAME_ORIGINS: `_printer_status` (routes/printers.py,
+1.3.2) answers from the MQTT client's last state, AMS included, for a printer that went offline
+while Bambuddy ran, but with only `connected: false` when it has no state since its start. The sync
+path (`deal_btn_sync`, `sync_ams_list`, `build_filament_ams_list`) does not depend on the sync mode
+or `bbl_use_printhost`.
+
+Bambuddy web tab removed (2026-12-11), at the user's request: Device (Web) covers it without a
+Bambuddy setting. Removed with it: `web_frame.py`, the "Web tab port" setting,
+`BambuddyClient.page_headers`, `test_web_frame.py`. A stored `web_port` is ignored
+(`merge_settings` keeps known keys only).

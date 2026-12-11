@@ -336,7 +336,7 @@ class AgentTest(ServiceTestBase):
         self.assertEqual(self.service.agent_command("d", '{"pushing":{"command":"pushall"}}'), bd.OK)
         self.assertEqual(self.service.agent_command("d", '{"print":{"command":"pause"}}'), bd.ERR_NOT_SUPPORTED)
 
-    def run_job(self, kind="print", choose=lambda default: default, **kw):
+    def run_job(self, kind="print", choose=lambda default, options=None: default, **kw):
         self.service.agent_announce()
         updates = []
         code = self.service.agent_job(kind, self.params(**kw), lambda *a: updates.append(a), lambda: False, choose)
@@ -360,19 +360,19 @@ class AgentTest(ServiceTestBase):
 
     def test_send_button_never_prints_by_default(self):
         seen = []
-        code, _ = self.run_job("send", choose=lambda default: seen.append(default) or default)
+        code, _ = self.run_job("send", choose=lambda default, options=None: seen.append(default) or default)
         self.assertEqual(code, bd.OK)
         self.assertEqual(seen, ["queue"])
         self.assertTrue(self.queued()[0]["manual_start"])
 
     def test_user_cancels_the_choice(self):
-        code, _ = self.run_job(choose=lambda default: None)
+        code, _ = self.run_job(choose=lambda default, options=None: None)
         self.assertEqual(code, bd.ERR_CANCELED)
         self.assertEqual(self.state["files"], {})
 
     def test_no_question_when_ask_is_off(self):
         self.service.configure({"base_url": self.server.url, "ask_action": False, "default_action": "store"})
-        code, _ = self.run_job(choose=lambda default: self.fail("asked"))
+        code, _ = self.run_job(choose=lambda default, options=None: self.fail("asked"))
         self.assertEqual(code, bd.OK)
         self.assertEqual(self.queued(), [])
 

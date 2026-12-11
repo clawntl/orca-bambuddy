@@ -33,8 +33,17 @@ REQUIRED_PERMISSIONS = {
     "library:upload": ("can_manage_library", "upload files"),
     "queue:create": ("can_queue", "queue and start prints"),
 }
+# Optional features: without these permissions their controls are hidden, nothing fails.
+OPTIONAL_PERMISSIONS = {
+    "queue:update_own": ("can_queue", "start, cancel and move your queued prints"),
+    "queue:update_all": ("can_queue", "reorder the queue and resume it"),
+    "printers:clear_plate": ("can_control_printer", "confirm a cleared plate"),
+    "smart_plugs:read": ("can_read_status", "show printer power"),
+    "smart_plugs:control": ("can_control_printer", "switch printer power"),
+}
 # How Bambuddy's Settings > API Keys dialog labels each flag.
-SCOPE_LABELS = {"can_read_status": "Read Status", "can_queue": "Manage Queue", "can_manage_library": "Manage Library"}
+SCOPE_LABELS = {"can_read_status": "Read Status", "can_queue": "Manage Queue", "can_manage_library": "Manage Library",
+                "can_control_printer": "Control Printer"}
 
 # Headers the plugin sets itself; extra headers must not replace them.
 RESERVED_HEADERS = frozenset(
@@ -46,6 +55,7 @@ _HEADER_NAME = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
 # Cloudflare's free plan rejects request bodies above 100 MB with HTTP 413.
 CLOUDFLARE_FREE_UPLOAD_LIMIT_MB = 100
+MAX_THUMBNAIL_BYTES = 512 * 1024
 
 # AppImage builds of OrcaSlicer bundle a Python whose OpenSSL looks for CA files at a
 # path from the build machine, so it starts with an empty trust store. These are the
@@ -560,3 +570,126 @@ class BambuddyClient:
 
     def queue_item(self, item_id: int) -> dict:
         return self._json("GET", f"/queue/{int(item_id)}")
+
+    def queue_items(self, status: str | None = None, printer_id: int | None = None) -> list[dict]:
+        """GET /queue/ with one status (Bambuddy 1.3 also takes several, comma-separated)."""
+        return self._json("GET", "/queue/", params={"status": status, "printer_id": printer_id})
+
+    def queue_history(self, *, offset: int = 0, limit: int = 25, status: str | None = None) -> dict:
+        """Finished, failed, skipped and cancelled items, newest first: {"items", "total"}.
+        Bambuddy 1.3 and later; older servers answer 404 or, matching /queue/{item_id}, 422."""
+        params = {"offset": int(offset), "limit": int(limit), "status": status, "sort_by": "date"}
+        return self._json("GET", "/queue/history", params=params)
+
+    def queue_action(self, item_id: int, action: str) -> dict:
+        """POST /queue/{id}/start|cancel|stop. Start never skips Bambuddy's filament check."""
+        if action not in ("start", "cancel", "stop"):
+            raise ValueError(f"unknown queue action {action!r}")
+        return self._json("POST", f"/queue/{int(item_id)}/{action}")
+
+    def update_queue_item(self, item_id: int, payload: dict) -> dict:
+        return self._json("PATCH", f"/queue/{int(item_id)}", json_body=payload)
+
+    def reorder_queue(self, order: list[int]) -> dict:
+        """New positions for the pending items, first = 1 (needs queue:update_all)."""
+        items = [{"id": int(item_id), "position": n} for n, item_id in enumerate(order, 1)]
+        return self._json("POST", "/queue/reorder", json_body={"items": items})
+
+    def resume_queue(self, *, printer_id: int | None = None, target_model: str | None = None) -> dict:
+        """Release items held by "only if the previous print succeeded". By model: 1.3 and later."""
+        if printer_id:
+            return self._json("POST", f"/queue/printer/{int(printer_id)}/resume")
+        return self._json("POST", f"/queue/model/{urllib.parse.quote(target_model or '', safe='')}/resume")
+
+    def create_queue_item(self, payload: dict) -> dict:
+        return self._json("POST", "/queue/", json_body=payload)
+
+    def archive(self, archive_id: int) -> dict:
+        return self._json("GET", f"/archives/{int(archive_id)}")
+
+    def queue_thumbnail(self, item: dict) -> tuple[str, bytes] | None:
+        """The plate picture of a queue item, fetched through the API (never from a URL the
+        response names). None when the item has none."""
+        if item.get("library_file_id") and item.get("library_file_thumbnail"):
+            root = f"/library/files/{int(item['library_file_id'])}"
+        elif item.get("archive_id") and item.get("archive_thumbnail") and not item.get("archive_deleted"):
+            root = f"/archives/{int(item['archive_id'])}"
+        else:
+            return None
+        paths = [f"{root}/thumbnail"]
+        if item.get("plate_id"):
+            paths.insert(0, f"{root}/plate-thumbnail/{int(item['plate_id'])}")
+        for n, path in enumerate(paths):
+            try:
+                with self._send("GET", path, timeout=5) as resp:
+                    data = resp.read(MAX_THUMBNAIL_BYTES + 1)
+            except BambuddyError as e:
+                if e.status == 404 and n + 1 < len(paths):
+                    continue
+                raise
+            if len(data) > MAX_THUMBNAIL_BYTES:
+                return None
+            for magic, mime in ((b"\x89PNG\r\n\x1a\n", "image/png"), (b"\xff\xd8\xff", "image/jpeg")):
+                if data.startswith(magic):
+                    return mime, data
+            if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+                return "image/webp", data
+            return None
+        return None
+
+    def library_folders(self) -> list[dict]:
+        return self._json("GET", "/library/folders")
+
+    # ---- printers: plate and power ------------------------------------------------
+
+    def clear_plate(self, printer_id: int) -> dict:
+        return self._json("POST", f"/printers/{int(printer_id)}/clear-plate")
+
+    def plate_clear_required(self) -> bool:
+        """Whether Bambuddy waits for "plate cleared" before it starts the next queued print."""
+        try:
+            prefs = self._json("GET", "/settings/ui-preferences")
+        except BambuddyError as e:
+            if e.status != 404:
+                raise
+            prefs = self._json("GET", "/settings/")
+        return prefs.get("require_plate_clear") is True
+
+    def printer_smart_plug(self, printer_id: int) -> dict | None:
+        return self._json("GET", f"/smart-plugs/by-printer/{int(printer_id)}")
+
+    def smart_plug_status(self, plug_id: int) -> dict:
+        return self._json("GET", f"/smart-plugs/{int(plug_id)}/status")
+
+    def control_smart_plug(self, plug_id: int, action: str) -> dict:
+        if action not in ("on", "off"):
+            raise ValueError(f"unknown plug action {action!r}")
+        return self._json("POST", f"/smart-plugs/{int(plug_id)}/control", json_body={"action": action})
+
+    # ---- billing ------------------------------------------------------------------
+
+    def billing(self) -> dict:
+        """{"enabled", "cost_centers": [{"id", "name"}]}: the cost centres this key may print
+        against. With billing on, Bambuddy refuses a queue item without one."""
+        try:
+            flags = self._json("GET", "/settings/ui-flags")
+        except BambuddyError as e:
+            if e.status == 404:  # a server without billing
+                return {"enabled": False, "cost_centers": []}
+            raise
+        if not flags.get("billing_enabled"):
+            return {"enabled": False, "cost_centers": []}
+        try:
+            centers = self._json("GET", "/finance/cost-centers/mine")
+        except BambuddyError as e:
+            if e.status in (403, 404):
+                return {"enabled": True, "cost_centers": [], "error": "This API key may not list cost centres."}
+            raise
+        return {
+            "enabled": True,
+            "cost_centers": [
+                {"id": c["id"], "name": c.get("name") or f"#{c['id']}"}
+                for c in centers
+                if c.get("is_active", True) and c.get("can_print", True)
+            ],
+        }

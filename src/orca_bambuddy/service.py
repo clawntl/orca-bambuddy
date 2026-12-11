@@ -21,9 +21,10 @@ import urllib.parse
 from dataclasses import dataclass, field
 
 from . import bambu_dialect as bd
-from . import filament_export, matching, sliced3mf
+from . import control, filament_export, matching, sliced3mf
 from .bambuddy import (
     CLOUDFLARE_FREE_UPLOAD_LIMIT_MB,
+    OPTIONAL_PERMISSIONS,
     REQUIRED_PERMISSIONS,
     SCOPE_LABELS,
     BambuddyClient,
@@ -54,6 +55,9 @@ DEFAULT_SETTINGS = {
     "duplicate_policy": "reuse",  # reuse | keep
     "upload_limit_mb": 0,  # 0: no limit, or 100 when Cloudflare is in front
     "poll_interval_s": 5,
+    "folder_id": 0,  # library folder uploads go to; 0: the library's top level
+    "cost_center_id": 0,  # cost centre preselected when Bambuddy's billing is on; 0: none
+    "auto_off_after": False,  # preselect "power off when done" for printers with a smart plug
 }
 SECRET_KEYS = ("api_key", "cf_client_secret", "extra_headers")
 ACTIONS = ("print", "queue", "store")
@@ -74,6 +78,12 @@ STATUS_STALE_S = 30
 # configured, which changes the slot's filament id too; read them again then, and at most this
 # often otherwise.
 SLOT_PRESETS_TTL_S = 30.0
+IDENTITY_TTL_S = 300.0  # permissions of the API key, read again after a write is refused
+PLUG_TTL_S = 15.0  # smart plug state and power on the printer cards
+PLATE_SETTING_TTL_S = 60.0  # Bambuddy's "require plate clear" setting
+SEND_OPTIONS_TTL_S = 60.0  # library folders and cost centres for the send choices
+THUMBNAIL_TTL_S = 300.0
+HISTORY_PAGE = 25
 CAMERA_FPS = 10  # Bambuddy's default for /camera/stream
 NO_THREADS = (
     "The plugin is not allowed to start its background threads. Restart OrcaSlicer, open the "
@@ -245,6 +255,13 @@ def test_connection(client: BambuddyClient) -> dict:
         )
     if not missing:
         lines.append(("ok", "The key has every permission the plugin needs."))
+    optional: dict[str, list[str]] = {}
+    for perm, (flag, what) in OPTIONAL_PERMISSIONS.items():
+        if perm not in have:
+            optional.setdefault(flag, []).append(what)
+    if auth_enabled:
+        for flag, whats in optional.items():
+            lines.append(("info", f"Optional: '{SCOPE_LABELS[flag]}' ({flag}) would let the Bambuddy tab {', '.join(whats)}."))
     try:
         printers = client.printers()
         lines.append(("ok", f"{len(printers)} printer(s) visible."))
@@ -276,7 +293,91 @@ def printer_view(printer: dict, status: dict | None) -> dict:
         "remaining_min": s.get("remaining_time"),
         "errors": errors,
         "awaiting_plate_clear": bool(s.get("awaiting_plate_clear")),
+        "nozzle_temp": (s.get("temperatures") or {}).get("nozzle"),
+        "bed_temp": (s.get("temperatures") or {}).get("bed"),
     }
+
+
+def slots_view(status: dict, slot_presets: dict | None = None) -> list[dict]:
+    """The filaments of a printer card: AMS slots in Bambu's naming (A1..D4, HT-A), then the
+    external spool. A slot configured with a Bambuddy preset shows the preset's name."""
+    names = {}
+    for row in slot_presets.values() if isinstance(slot_presets, dict) else ():
+        if isinstance(row, dict) and row.get("preset_name") and row.get("ams_id") is not None and row.get("tray_id") is not None:
+            try:
+                names[(int(row["ams_id"]), int(row["tray_id"]))] = str(row["preset_name"]).split("@")[0].strip()
+            except (TypeError, ValueError):
+                pass
+    try:
+        tray_now = int(status.get("tray_now", 255))
+    except (TypeError, ValueError):
+        tray_now = 255
+    out = []
+
+    def slot(label, key, tray, active):
+        loaded = bool(tray.get("tray_type"))
+        color = str(tray.get("tray_color") or "")[:6]
+        out.append({
+            "label": label,
+            "empty": not loaded,
+            "color": "#" + color if loaded and len(color) == 6 else None,
+            "type": tray.get("tray_type") or "",
+            "name": (names.get(key) or tray.get("tray_sub_brands") or tray.get("tray_type") or "") if loaded else "",
+            "active": active,
+        })
+
+    for unit in status.get("ams") or []:
+        try:
+            uid = int(unit.get("id"))
+        except (TypeError, ValueError):
+            continue
+        ht = uid >= 128  # AMS HT units count from 128, one slot each
+        prefix = "HT-" + chr(ord("A") + uid - 128) if ht else chr(ord("A") + uid % 26)
+        for tray in unit.get("tray") or []:
+            tid = int(tray.get("id") or 0)
+            label = prefix if ht else f"{prefix}{tid + 1}"
+            slot(label, (uid, tid), tray, (uid if ht else uid * 4 + tid) == tray_now)
+    externals = [t for t in status.get("vt_tray") or [] if t.get("tray_type")]
+    for n, tray in enumerate(externals):
+        tid = int(tray.get("id") or 254)
+        slot("Ext" if len(externals) == 1 else f"Ext {'LR'[n] if n < 2 else n + 1}", (255, tid - 254), tray, tid == tray_now)
+    return out
+
+
+def folder_choices(folders: list) -> list[dict]:
+    """Library folders as [{"id", "label"}] with their path ("Parent / Child"). GET
+    /library/folders answers a tree (FolderTreeItem, "children"); read-only external folders
+    take no uploads and are left out."""
+    out: list[dict] = []
+
+    def walk(items, prefix, depth):
+        for f in sorted((f for f in items or [] if isinstance(f, dict) and "id" in f), key=lambda f: str(f.get("name")).lower()):
+            label = prefix + str(f.get("name") or f["id"])
+            if not f.get("external_readonly"):
+                out.append({"id": f["id"], "label": label})
+            if depth < 20:
+                walk(f.get("children"), label + " / ", depth + 1)
+
+    walk(folders if isinstance(folders, list) else [], "", 0)
+    return out
+
+
+def choice_options(choice: dict, action: str) -> dict:
+    """Queue options from the send choices: cost centre and power off when done."""
+    out: dict = {}
+    if action == "store":
+        return out
+    cost_center = choice.get("cost_center_id")
+    if type(cost_center) is int and cost_center > 0:
+        out["cost_center_id"] = cost_center
+    if choice.get("auto_off_after") is True:
+        out["auto_off_after"] = True
+    return out
+
+
+def choice_folder(choice: dict) -> int:
+    folder = choice.get("folder_id")
+    return folder if type(folder) is int and folder > 0 else 0
 
 
 @dataclass
@@ -293,6 +394,7 @@ class SendJob:
     remember_key: str | None = None
     remember_target: str | None = None
     name: str | None = None  # file name in Bambuddy; default: the file's own name
+    folder_id: int = 0  # library folder; 0: the top level
 
 
 @dataclass
@@ -376,6 +478,7 @@ class Service:
         self._relay: CameraRelay | None = None
         self._relay_failed = False
         self._camera_failure_reported = False
+        self._reset_caches()
 
     # ---- lifecycle ------------------------------------------------------------
 
@@ -418,8 +521,17 @@ class Service:
     def stopped(self) -> bool:
         return self._stop.is_set()
 
+    def _reset_caches(self) -> None:
+        self._identity: tuple | None = None  # (client, read at, identity)
+        self._plugs: dict[int, tuple[float, dict | None]] = {}
+        self._plate_setting: tuple | None = None  # (client, read at, required)
+        self._send_options: tuple | None = None  # (client, read at, options)
+        self._thumbnails: dict[tuple, tuple[float, str | None]] = {}
+        self._action_ids: list[str] = []
+
     def configure(self, cfg: dict) -> None:
         self.cfg = merge_settings(cfg)
+        self._reset_caches()
         self.client, self.client_problem = None, ""
         if self.cfg["base_url"]:
             client = BambuddyClient(make_connection(self.cfg))
@@ -567,8 +679,245 @@ class Service:
         except BambuddyError as e:
             self.host.post_page({"type": "printers", "printers": [], "error": e.message})
             return
-        views = [printer_view(p, statuses.get(p["id"])) for p in printers]
+        ident = self.identity(client)
+        waiting = any(st.get("awaiting_plate_clear") is True for st in statuses.values())
+        plate_required = waiting and self._plate_clear_required(client)
+        views = []
+        for p in printers:
+            st = statuses.get(p["id"]) or {}
+            view = printer_view(p, st)
+            view["slots"] = slots_view(st, self.slot_presets(client, p["id"], st)) if st else []
+            # Bambuddy holds the queue only while its "require plate clear" setting is on.
+            view["can_clear_plate"] = (
+                plate_required and st.get("awaiting_plate_clear") is True and control.can(ident, "printers:clear_plate")
+            )
+            view["power"] = self._plug(client, p["id"]) if control.can(ident, "smart_plugs:read") else None
+            view["can_switch_power"] = control.can(ident, "smart_plugs:control")
+            views.append(view)
         self.host.post_page({"type": "printers", "printers": views, "focus": self._focus_printer, "error": None})
+
+    # ---- permissions, plate, power -------------------------------------------------
+
+    def identity(self, client: BambuddyClient, fresh: bool = False) -> dict:
+        """What the API key may do (control.identity), cached; without an answer, nothing."""
+        now = time.monotonic()
+        cached = self._identity
+        if not fresh and cached and cached[0] is client and now - cached[1] < IDENTITY_TTL_S:
+            return cached[2]
+        try:
+            ident = control.identity(client)
+        except BambuddyError as e:
+            log.info("Permissions not read: %s", e.message)
+            return cached[2] if cached and cached[0] is client else {"id": None, "permissions": [], "open": False}
+        if client is self.client:
+            self._identity = (client, now, ident)
+        return ident
+
+    def _plate_clear_required(self, client: BambuddyClient) -> bool:
+        now = time.monotonic()
+        cached = self._plate_setting
+        if cached and cached[0] is client and now - cached[1] < PLATE_SETTING_TTL_S:
+            return cached[2]
+        try:
+            required = client.plate_clear_required()
+        except BambuddyError:
+            required = False  # unknown: do not offer the control
+        self._plate_setting = (client, now, required)
+        return required
+
+    def _plug(self, client: BambuddyClient, printer_id: int) -> dict | None:
+        now = time.monotonic()
+        cached = self._plugs.get(printer_id)
+        if cached and now - cached[0] < PLUG_TTL_S:
+            return cached[1]
+        view = control.plug_view(client, printer_id)
+        self._plugs[printer_id] = (now, view)
+        return view
+
+    def _fresh_action(self, data: dict) -> bool:
+        """False for a request id seen before: a double click must not send a write twice."""
+        rid = str(data.get("request_id") or "")
+        if not rid or rid in self._action_ids:
+            return False
+        self._action_ids = (self._action_ids + [rid])[-200:]
+        return True
+
+    def printer_action(self, data: dict) -> None:
+        """Clear the plate or switch the printer's plug, from a printer card."""
+        reply = {"type": "action_result", "scope": "printer", "request_id": data.get("request_id"), "ok": False}
+        client, action = self.client, data.get("action")
+        try:
+            if client is None:
+                raise control.ActionError(self._no_client("Set the Bambuddy URL first."))
+            if not self._fresh_action(data):
+                return
+            printer_id = data.get("printer_id")
+            if type(printer_id) is not int or data.get("confirmed") is not True:
+                raise control.ActionError("Invalid request.")
+            ident = self.identity(client, fresh=True)
+            if action == "clear_plate":
+                reply["message"] = control.clear_plate(client, ident, printer_id)
+                self._plate_setting = None
+            elif action in ("power_on", "power_off"):
+                plug_id = data.get("plug_id")
+                if type(plug_id) is not int:
+                    raise control.ActionError("Invalid request.")
+                printers = self._fetch_printers(client)
+                reply["message"] = control.switch_power(client, ident, printer_id, plug_id, action == "power_on", printers)
+                self._plugs.pop(printer_id, None)
+            else:
+                raise control.ActionError("Unknown action.")
+            reply["ok"] = True
+        except control.ActionError as e:
+            reply["message"] = str(e)
+        except BambuddyError as e:
+            reply["message"] = e.message
+        self.host.post_page(reply)
+        self._safely(self.refresh_status)
+
+    # ---- the queue --------------------------------------------------------------------
+
+    def _thumbnail(self, client: BambuddyClient, item: dict) -> str | None:
+        key = (item.get("library_file_id"), item.get("archive_id"), item.get("plate_id"),
+               item.get("library_file_thumbnail") or item.get("archive_thumbnail"))
+        if key[3] is None:
+            return None
+        now = time.monotonic()
+        cached = self._thumbnails.get(key)
+        if cached and now - cached[0] < THUMBNAIL_TTL_S:
+            return cached[1]
+        image = None
+        try:
+            found = client.queue_thumbnail(item)
+            if found:
+                image = f"data:{found[0]};base64," + base64.b64encode(found[1]).decode("ascii")
+        except BambuddyError:
+            pass  # a missing picture must not hide the item
+        if len(self._thumbnails) >= 64:
+            self._thumbnails.pop(next(iter(self._thumbnails)))
+        self._thumbnails[key] = (now, image)
+        return image
+
+    def _queue_view(self, client: BambuddyClient, item: dict, ident: dict, thumbnail: bool = True) -> dict:
+        status = self._statuses.get(item.get("printer_id")) or {}
+        printing = item.get("status") == "printing"
+        view = {
+            "id": item.get("id"),
+            "status": item.get("status"),
+            "name": item.get("archive_name") or item.get("library_file_name") or f"Item {item.get('id')}",
+            "plate": item.get("plate_id"),
+            "printer": item.get("printer_name") or (f"any {item['target_model']}" if item.get("target_model") else ""),
+            "model": item.get("sliced_for_model"),
+            "manual_start": bool(item.get("manual_start")),
+            "waiting": item.get("waiting_reason") or "",
+            "error": item.get("error_message") or "",
+            "batch": item.get("batch_name") or "",
+            "batch_id": item.get("batch_id"),
+            "owner": item.get("created_by_username") or "",
+            "time_s": item.get("print_time_seconds"),
+            "weight_g": item.get("filament_used_grams"),
+            "filament": item.get("filament_type") or "",
+            "color": item.get("filament_color") or "",
+            "power_off": bool(item.get("auto_off_after")),
+            "finished": item.get("completed_at") or "",
+            "progress": status.get("progress") if printing else None,
+            "remaining_min": status.get("remaining_time") if printing else None,
+            "controls": control.item_controls(item, ident),
+            "thumbnail": self._thumbnail(client, item) if thumbnail else None,
+        }
+        if "move" in view["controls"]:
+            view["targets"] = control.compatible_targets(item, self._printers)
+        return view
+
+    def queue_refresh(self) -> None:
+        client = self.client
+        if client is None:
+            self.host.post_page({"type": "queue", "items": [], "error": self._no_client("Bambuddy URL not set.")})
+            return
+        try:
+            ident = self.identity(client)
+            if not self._printers:
+                self._fetch_printers(client)
+            items = control.active(client)
+        except BambuddyError as e:
+            self.host.post_page({"type": "queue", "items": [], "error": e.message})
+            return
+        self.host.post_page({
+            "type": "queue",
+            "items": [self._queue_view(client, i, ident) for i in items],
+            "token": control.order_token(items),
+            "can_reorder": control.can(ident, "queue:update_all"),
+            "error": None,
+        })
+
+    def queue_history(self, offset: int = 0) -> None:
+        client = self.client
+        if client is None:
+            return
+        reply = {"type": "history", "items": [], "offset": max(0, int(offset)), "total": 0, "error": None}
+        try:
+            ident = self.identity(client)
+            page = client.queue_history(offset=reply["offset"], limit=HISTORY_PAGE)
+            items = [i for i in page.get("items") or [] if i.get("status") in control.TERMINAL]
+            reply.update(items=[self._queue_view(client, i, ident, thumbnail=False) for i in items], total=page.get("total") or 0)
+        except BambuddyError as e:
+            # Bambuddy 1.2.x has no /queue/history: the path reaches /queue/{item_id} (422).
+            reply["error"] = "The queue history needs Bambuddy 1.3 or later." if e.status in (404, 405, 422) else e.message
+        self.host.post_page(reply)
+
+    def queue_action(self, data: dict) -> None:
+        reply = {"type": "action_result", "scope": "queue", "request_id": data.get("request_id"), "ok": False}
+        client = self.client
+        try:
+            if client is None:
+                raise control.ActionError(self._no_client("Set the Bambuddy URL first."))
+            if not self._fresh_action(data):
+                return
+            if data.get("action") in ("cancel", "stop") and data.get("confirmed") is not True:
+                raise control.ActionError("Invalid request.")
+            ident = self.identity(client, fresh=True)
+            reply["message"] = control.queue_action(client, ident, data, self._fetch_printers(client))
+            reply["ok"] = True
+        except control.ActionError as e:
+            reply["message"] = str(e)
+        except BambuddyError as e:
+            reply["message"] = e.message
+        self.host.post_page(reply)
+        self._safely(self.queue_refresh)
+        if data.get("from_history"):
+            self._safely(self.queue_history, 0)
+
+    # ---- send choices -------------------------------------------------------------------
+
+    def send_options(self, printer_id: int | None = None) -> dict:
+        """Library folders, billing (cost centres) and the printer's plug, for the send choices.
+        Cached SEND_OPTIONS_TTL_S. Every part is optional: a failure leaves it out."""
+        client = self.client
+        if client is None:
+            return {"folders": [], "billing": {"enabled": False, "cost_centers": []}, "plug": None}
+        now = time.monotonic()
+        cached = self._send_options
+        if cached and cached[0] is client and now - cached[1] < SEND_OPTIONS_TTL_S:
+            options = dict(cached[2])
+        else:
+            options = {"folders": [], "billing": {"enabled": False, "cost_centers": []}}
+            try:
+                options["folders"] = folder_choices(client.library_folders())
+            except BambuddyError as e:
+                log.info("Library folders not read: %s", e.message)
+            try:
+                options["billing"] = client.billing()
+            except BambuddyError as e:
+                options["billing"] = {"enabled": False, "cost_centers": [], "error": e.message}
+            self._send_options = (client, now, dict(options))
+        plug = None
+        if printer_id and control.can(self.identity(client), "smart_plugs:read"):
+            plug = self._plug(client, printer_id)
+        options["plug"] = plug if plug and plug.get("controllable") else None
+        return options
+
+    def page_send_options(self, printer_id: int | None = None) -> None:
+        self.host.post_page({"type": "send_options", "printer_id": printer_id, **self.send_options(printer_id)})
 
     def snapshot(self, printer_id: int) -> None:
         client = self.client
@@ -725,6 +1074,8 @@ class Service:
             plate=None if plate in (None, "", "all") else int(plate),
             remember_key=request.get("remember_key") or context.get("printer_preset"),
             remember_target=target.get("id"),
+            options=choice_options(request, action),
+            folder_id=choice_folder(request),
         )
         self._sending = True
 
@@ -780,7 +1131,7 @@ class Service:
                 "plan). Reduce the file size, or raise 'Upload limit' if your Cloudflare plan allows more.",
             )
 
-        file_id, how = self._upload(client, info.path, name, progress, cancelled)
+        file_id, how = self._upload(client, info.path, name, progress, cancelled, job.folder_id)
         if job.action == "store":
             return {"ok": True, "message": f"{name} {how} the Bambuddy library.", "url": client.web_url("/files"), "file_id": file_id}
 
@@ -829,15 +1180,20 @@ class Service:
                 f"{printer.get('model')}. Select the matching printer preset and slice again.",
             )
 
-    def _upload(self, client: BambuddyClient, path: str, name: str, progress, cancelled) -> tuple[int, str]:
-        """Upload unless the identical file is already in the library. Returns (id, verb)."""
+    def _upload(
+        self, client: BambuddyClient, path: str, name: str, progress, cancelled, folder: int = 0
+    ) -> tuple[int, str]:
+        """Upload unless the identical file is already in the library (in that folder, when one
+        is chosen). Returns (id, verb)."""
         reuse = self.cfg["duplicate_policy"] == "reuse"
-        digest = sha256_of(path)
+        sha = sha256_of(path)
+        digest = f"{sha}@{folder}" if folder else sha  # the top level keeps its old key
         uploads = self.state.data["uploads"]
         if reuse and digest in uploads:
             try:
                 existing = client.library_file(uploads[digest])
-                if existing.get("file_hash") == digest and not existing.get("deleted_at"):
+                same_folder = not folder or int(existing.get("folder_id") or 0) == folder
+                if existing.get("file_hash") == sha and not existing.get("deleted_at") and same_folder:
                     progress(100, "Identical file already in the Bambuddy library")
                     return existing["id"], "was already in"
             except BambuddyError as e:
@@ -855,9 +1211,17 @@ class Service:
                 last[0] = now
                 progress(int(sent * 100 / total) if total else 100, f"{sent / 1048576:.1f} of {total / 1048576:.1f} MB")
 
-        resp = client.upload_library_file(path, name, progress=on_chunk)
+        resp = client.upload_library_file(path, name, folder_id=folder or None, progress=on_chunk)
         file_id, verb = resp["id"], "was uploaded to"
         dup = resp.get("duplicate_of")
+        if dup and reuse and folder:
+            # Bambuddy finds duplicates anywhere in the library; keep the new copy when the
+            # older one is in another folder than the one chosen.
+            try:
+                if int(client.library_file(dup).get("folder_id") or 0) != folder:
+                    dup = None
+            except BambuddyError:
+                dup = None
         if dup and reuse:
             # Bambuddy keeps both copies and reports the older one; keep the older one.
             try:
@@ -1142,11 +1506,34 @@ class Service:
         printer = bd.find_printer(self._printers, dev)
         return (printer or {}).get("name") or dev
 
+    def _agent_send_options(self, printer_id: int, cancelled) -> dict | None:
+        """send_options() for the Print/Send buttons, read on the send thread: OrcaSlicer's job
+        thread is not one the plugin started, so 2.5.0-beta would audit its requests. None when
+        the user cancels meanwhile; without the threads, no options."""
+        done = threading.Event()
+        found: dict = {}
+
+        def fetch():
+            try:
+                found.update(self.send_options(printer_id))
+            finally:
+                done.set()
+
+        if not self.run_job(fetch):
+            return _no_options()
+        while not done.wait(0.2):
+            if cancelled():
+                return None
+        return found or _no_options()
+
     def agent_job(self, kind: str, params, update, cancelled, choose) -> int:
         """start_local_print / start_send_gcode_to_sdcard on OrcaSlicer's job thread.
 
-        ``kind`` is "print" (Print button) or "send" (Send button). ``choose(default)`` asks
-        the user for the action when the settings say so and returns None on cancel. The
+        ``kind`` is "print" (Print button) or "send" (Send button). ``choose(default, options)``
+        asks the user when the settings say so, or when billing needs a cost centre and none is
+        preset. ``options`` are send_options() plus "preset", the choice made without asking. It
+        returns a dict like "preset" ("action", "folder_id", "cost_center_id", "auto_off_after"),
+        an action string, or None on cancel. The
         upload itself runs on a plugin thread; this thread relays its progress.
         """
         dev = getattr(params, "dev_id", "")
@@ -1158,8 +1545,24 @@ class Service:
         default = self.cfg["default_action"]
         if kind == "send" and default == "print":
             default = "queue"  # the Send button never starts a print on its own
-        action = choose(default) if self.cfg["ask_action"] else default
-        if action is None:
+        options = self._agent_send_options(pid, cancelled)
+        if options is None:
+            return bd.ERR_CANCELED
+        billing = options["billing"]
+        centers = {c["id"] for c in billing.get("cost_centers") or []}
+        preset = {
+            "action": default,
+            "folder_id": self.cfg["folder_id"] if any(f["id"] == self.cfg["folder_id"] for f in options["folders"]) else 0,
+            "cost_center_id": self.cfg["cost_center_id"] if self.cfg["cost_center_id"] in centers else None,
+            "auto_off_after": bool(self.cfg["auto_off_after"] and options["plug"]),
+        }
+        # With billing on, Bambuddy refuses a print without a cost centre: ask when none is set.
+        must_ask = billing.get("enabled") and default != "store" and preset["cost_center_id"] is None
+        choice = choose(default, {**options, "preset": preset}) if self.cfg["ask_action"] or must_ask else preset
+        if isinstance(choice, str):
+            choice = {**preset, "action": choice}
+        action = choice.get("action") if isinstance(choice, dict) else None
+        if action not in ACTIONS:
             return bd.ERR_CANCELED
         name = printer.get("name") or dev
         plate = int(getattr(params, "plate_index", 0) or 0)
@@ -1169,8 +1572,9 @@ class Service:
             printer_id=pid,
             label=name,
             plate=plate if plate > 0 else None,
-            options=bd.queue_options(params) if kind == "print" else {},
+            options={**(bd.queue_options(params) if kind == "print" else {}), **choice_options(choice, action)},
             name=job_name_from_params(params, self.agent.job_titles.pop(dev, None)),
+            folder_id=choice_folder(choice),
         )
 
         events: queue.Queue = queue.Queue()
@@ -1203,6 +1607,10 @@ class Service:
             return bd.ERR_UPLOAD_FAILED if kind == "print" else bd.ERR_SEND_UPLOAD_FAILED
         update(bd.STAGE_FINISHED, 100, "3")
         return bd.OK
+
+
+def _no_options() -> dict:
+    return {"folders": [], "billing": {"enabled": False, "cost_centers": []}, "plug": None}
 
 
 def job_name_from_params(params, title: str | None = None) -> str:

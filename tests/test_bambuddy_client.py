@@ -279,7 +279,7 @@ class ClientTest(unittest.TestCase):
         r = run_connection_test(self.client())
         self.assertTrue(r["ok"])
         self.assertIn("1.2.5.7", r["lines"][0][1])
-        self.assertTrue(all(level == "ok" for level, _ in r["lines"]))
+        self.assertTrue(all(level in ("ok", "info") for level, _ in r["lines"]))
 
     def test_connection_report_missing_scopes(self):
         bambuddy_routes(self.server, permissions=["printers:read", "queue:read", "camera:view"])

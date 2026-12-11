@@ -30,6 +30,7 @@ def fake_orca(storage: str, request_permissions) -> types.ModuleType:
     orca.printer_agent = types.SimpleNamespace(
         PrinterAgentBase=type("PrinterAgentBase", (), {}),
         CameraStreamMode=types.SimpleNamespace(None_=0, HTTP=1),
+        FilamentSyncMode=types.SimpleNamespace(None_=0, Subscription=1, Pull=2),
     )
     orca.pages = types.SimpleNamespace(PagesPluginCapabilityBase=type("PagesPluginCapabilityBase", (), {}))
     orca.host = types.SimpleNamespace(plugin=types.SimpleNamespace(storage=lambda: storage))
@@ -169,6 +170,12 @@ class LoadTimeRequestTest(unittest.TestCase):
         self.assertEqual(agent.get_camera_url(), "")
         agent.service = types.SimpleNamespace(camera_url=lambda: "http://127.0.0.1:1/s/1")
         self.assertEqual(agent.get_camera_url(), "http://127.0.0.1:1/s/1")
+
+    def test_agent_reports_subscription_filament_sync(self):
+        # Keeps the sidebar's sync button for presets with a 3rd-party print host (Device (Web)).
+        _, module_file = self.install()
+        adapter = self.adapter_at(module_file)
+        self.assertEqual(adapter.BambuddyAgent().get_filament_sync_mode(), 1)
 
     def test_alpha_signature_means_unaudited_threads(self):
         def alpha(fs_read=()):  # 2.5.0-alpha: fs_read only

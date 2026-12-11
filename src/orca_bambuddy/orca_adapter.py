@@ -26,12 +26,12 @@ import webbrowser
 import orca
 
 from . import bambu_dialect as bd
-from . import filament_export
+from . import filament_export, printer_presets
 from . import service as svc
 from . import ui
 from .camera_relay import RELAY_ORIGIN
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 AGENT_CAPABILITY = "Bambuddy printer agent"
 PAGE_CAPABILITY = "Bambuddy"
 AGENT_NOT_STARTED = (
@@ -342,29 +342,82 @@ def library_filament_candidates() -> list[filament_export.Candidate]:
     return found
 
 
-def choose_action(file_label: str, target_label: str, default: str, cancelled) -> str | None:
-    """Ask which action to take, from OrcaSlicer's job thread. None means cancel."""
+def printer_preset_context() -> dict:
+    """OrcaSlicer's printer presets and the user preset folder it loads them from (UI thread).
+
+    {"presets", "user_dir"}, or {"error"}. The plugin API names no preset folder, so it is the
+    folder of the user's own presets (Preset.file, in data_dir()/user/<id>/), or "default"
+    when no account is signed in (GUI_App: the folder of the signed-out user). Preset.file,
+    is_external and is_project_embedded are in 2.5.0-alpha to 2.5.3 (PluginHostPresets.cpp).
+    """
+    location = plugin_location()
+    if location is None:
+        return {"error": "This plugin is not installed as an OrcaSlicer plugin, so it cannot find the preset folder."}
+    user_root = os.path.join(os.path.dirname(location[0]), "user")
+    bundle = orca.host.preset_bundle()
+    presets, users = [], set()
+    for n, collection in enumerate((bundle.printers, bundle.prints, bundle.filaments)):
+        for i in range(collection.size()):
+            p = collection.preset(i)
+            if n == 0:
+                presets.append({"name": p.name, "is_system": bool(p.is_system), **{
+                    key: p.config_value(key) or ""
+                    for key in ("printer_model", "printer_variant", "nozzle_diameter", "printer_agent",
+                                "print_host_webui")}})
+            if p.is_system or p.is_external or p.is_project_embedded or not p.file:
+                continue
+            try:
+                rel = os.path.relpath(os.path.abspath(p.file), user_root)
+            except ValueError:  # another drive
+                continue
+            parts = rel.split(os.sep)
+            if parts[0] != ".." and len(parts) >= 3:
+                users.add(parts[0])
+    if not users:
+        info = orca.host.app_info()
+        if info.get("is_signed_in") is False and info.get("is_bambu_signed_in") is False:
+            users.add("default")
+    if len(users) != 1:
+        return {"error": "Could not tell which preset folder OrcaSlicer uses. Save any preset of your own once "
+                         "(for example a copy of a process preset), then try again."}
+    return {"presets": presets, "user_dir": os.path.join(user_root, users.pop())}
+
+
+def choose_action(file_label: str, target_label: str, default: str, options: dict, cancelled) -> dict | None:
+    """Ask what to do with the plate, from OrcaSlicer's job thread: the action, and where
+    Bambuddy has them, the library folder, the cost centre and "power off when done".
+    ``options`` come from Service.send_options. None means cancel."""
     done = threading.Event()
     answer: dict = {}
 
     def on_submit(data):
-        answer.update(data or {})
-        if answer.get("dont_ask") and answer.get("action"):
-            RUNTIME.save_settings({"ask_action": False, "default_action": answer["action"]})
+        answer.update(data if isinstance(data, dict) else {})
+        if answer.get("dont_ask") and answer.get("action") in svc.ACTIONS:
+            saved = {"ask_action": False, "default_action": answer["action"], "folder_id": svc.choice_folder(answer),
+                     "auto_off_after": answer.get("auto_off_after") is True}
+            if type(answer.get("cost_center_id")) is int:
+                saved["cost_center_id"] = answer["cost_center_id"]
+            RUNTIME.save_settings(saved)
         done.set()
 
     def on_close():
         done.set()
 
-    html = ui.chooser_html({"file": file_label, "target": target_label, "default": default})
+    folders = options.get("folders") or []
+    billing = options.get("billing") or {}
+    context = {
+        "file": file_label, "target": target_label, "default": default, "preset": options.get("preset") or {},
+        "folders": folders, "billing": billing, "plug": bool(options.get("plug")),
+    }
+    rows = bool(folders) + bool(billing.get("enabled")) + bool(options.get("plug"))
     orca.host.ui.create_window(
-        html=html, title="Send to Bambuddy", width=520, height=330,
+        html=ui.chooser_html(context), title="Send to Bambuddy", width=540, height=340 + 46 * rows,
         on_close=on_close, style=orca.host.ui.WINDOW_MODAL, on_submit=on_submit,
     )
     while not done.wait(0.2):
         if cancelled():
             return None
-    return answer.get("action")
+    return answer if answer.get("action") in svc.ACTIONS else None
 
 
 class BambuddyAgent(orca.printer_agent.PrinterAgentBase):
@@ -395,6 +448,14 @@ class BambuddyAgent(orca.printer_agent.PrinterAgentBase):
 
     def get_default_config(self):
         return dict(svc.DEFAULT_SETTINGS)
+
+    def get_filament_sync_mode(self):
+        # The base answers None_ (IPrinterAgent), which hides the sidebar's filament sync button
+        # for a Bambu preset with "bbl_use_printhost" on (Plater::on_config_change; the plugin's
+        # presets turn it on for Device (Web), see printer_presets.py). Subscription is what
+        # BBLPrinterAgent answers: the AMS list follows the status the agent pushes
+        # (GUI_App's LAN message handler, DeviceManager::OnSelectedMachineChanged).
+        return orca.printer_agent.FilamentSyncMode.Subscription
 
     def has_config_ui(self):
         return True
@@ -471,9 +532,9 @@ class BambuddyAgent(orca.printer_agent.PrinterAgentBase):
         cancelled = cancel_fn or (lambda: False)
         target = self.service.printer_name(params.dev_id)
 
-        def choose(default):
+        def choose(default, options):
             title = self.service.agent.job_titles.get(params.dev_id)
-            return choose_action(svc.job_name_from_params(params, title), target, default, cancelled)
+            return choose_action(svc.job_name_from_params(params, title), target, default, options, cancelled)
 
         return self.service.agent_job(kind, params, update, cancelled, choose)
 
@@ -600,6 +661,63 @@ class BambuddyPage(orca.pages.PagesPluginCapabilityBase):
             s.submit(s.page_check, data["path"], data.get("target"), data.get("action"))
         elif kind == "send":
             s.page_send(data, slicer_context())
+        elif kind == "send_options":
+            pid = data.get("printer_id")
+            s.submit(s.page_send_options, pid if type(pid) is int else None)
+        elif kind == "queue":
+            s.submit(s.queue_refresh)
+        elif kind == "history":
+            offset = data.get("offset")
+            s.submit(s.queue_history, offset if type(offset) is int else 0)
+        elif kind == "queue_action":
+            s.submit(s.queue_action, data)
+        elif kind == "printer_action":
+            s.submit(s.printer_action, data)
+        elif kind == "presets":
+            self.printer_presets(data.get("action"))
+
+    def printer_presets(self, action=None):
+        """The "- Bambuddy" printer presets (printer_presets.py). UI thread: the presets are
+        read from OrcaSlicer, and files in its data folder may be written from here without a
+        prompt (PluginAuditManager.cpp, add_global_allowed_root(data_dir()))."""
+        s = self.service
+        reply = {"type": "presets", "rows": [], "error": None, "message": None}
+        models = [p.get("model") for p in s._printers if p.get("is_active", True)]
+        try:
+            if not models:
+                raise ValueError("No printers from Bambuddy yet. Check the connection on the Printers page.")
+            ctx = printer_preset_context()
+            if ctx.get("error"):
+                raise ValueError(ctx["error"])
+            user_dir = ctx["user_dir"]
+            owned = set(s.state.data.get("printer_presets") or [])
+            web_url = svc.dashboard_url(s.cfg["base_url"]) if s.cfg["base_url"] else ""
+            if action == "create":
+                rows = printer_presets.plan(models, ctx["presets"], printer_presets.presets_on_disk(user_dir), owned,
+                                            web_url)
+                written = printer_presets.create(user_dir, rows, web_url)
+                updated = printer_presets.update(user_dir, rows, web_url)
+                owned |= set(written)
+                changed = len(written) + len(updated)
+                reply["message"] = (f"{changed} preset(s) written. Restart OrcaSlicer to use them."
+                                    if changed else "Nothing to create or update.")
+            elif action == "remove":
+                removed, kept = printer_presets.remove(user_dir, sorted(owned))
+                owned -= set(removed)
+                reply["message"] = f"{len(removed)} preset(s) removed; they disappear after OrcaSlicer restarts." + (
+                    f" Kept {len(kept)} you changed since." if kept else "")
+            if action in ("create", "remove"):
+                s.state.data["printer_presets"] = sorted(owned)
+                s.state.save()
+            reply["rows"] = printer_presets.plan(models, ctx["presets"], printer_presets.presets_on_disk(user_dir), owned,
+                                                 web_url)
+            reply["owned"] = len(owned)
+        except (OSError, ValueError) as e:
+            reply["error"] = str(e)
+        except Exception as e:  # noqa: BLE001 - e.g. a preset API missing in this OrcaSlicer
+            log.exception("Printer presets failed")
+            reply["error"] = f"Could not read OrcaSlicer's presets: {e}"
+        self.post_message(reply)
 
 
 @orca.plugin

@@ -1,61 +1,129 @@
 name: Release
 
-# Runs when a GitHub release is published (tag vX.Y.Z matching __version__ in
-# src/orca_bambuddy/orca_adapter.py): tests, attaches the wheel to the release and, when the
+# Releases a version: tests, checks the tag against __version__ in
+# src/orca_bambuddy/orca_adapter.py, attaches the wheel to the GitHub release and, when the
 # repository variable ORCACLOUD_PUBLISH is "true", publishes the same wheel as a new version of
 # the plugin on OrcaCloud.
+#
+# Three ways to start it:
+# - Run workflow (Actions > Release > Run workflow, on the default branch): releases the
+#   version in __version__. It tags the branch's latest commit and creates the release, with
+#   the notes given or notes generated from the commits since the previous release.
+# - Push a tag vX.Y.Z (git tag v0.6.0 && git push origin v0.6.0). The workflow creates the
+#   GitHub release, with generated notes.
+# - Publish a release yourself (GitHub UI or gh release create), with your own notes.
+# A release the GitHub UI creates also pushes its tag; that run finds the release and leaves the
+# work to the run for the published release, so every version is released once. A release or
+# tag created with GITHUB_TOKEN, as here, starts no further workflow run.
 #
 # OrcaCloud publishing uses trusted publishing (GitHub OIDC), so there are no secrets: connect
 # this repository to the plugin first (OrcaCloud > Plugins > Shared Plugins > the plugin > Edit
 # plugin > GitHub publishing). The publish step follows the workflow from OrcaCloud's help guide
 # (https://cloud.orcaslicer.com/wiki/, "Publish from GitHub").
-#
-# Create the release by hand (GitHub UI or `gh release create`): a release created by another
-# workflow with GITHUB_TOKEN does not start this one.
 on:
+  workflow_dispatch:
+    inputs:
+      notes:
+        description: "Release notes (empty: generated from the commits since the last release)"
+        required: false
+        default: ""
+  push:
+    tags: ["v*.*.*"]
   release:
     types: [published]
 
 permissions:
-  contents: write  # attach the wheel to the release
+  contents: write  # create the tag and release, attach the wheel
   id-token: write  # OIDC token for OrcaCloud
+
+concurrency:
+  # One run per version. A manual run's tag is known only once the code is checked out; it can
+  # meet no tag or release run, which its own tag and release (GITHUB_TOKEN) do not start.
+  group: release-${{ github.event_name == 'workflow_dispatch' && 'manual' || github.ref_name }}
+  cancel-in-progress: false
 
 jobs:
   release:
     runs-on: ubuntu-24.04
     env:
       PLUGIN_FILES: dist/orca_bambuddy_any.whl
+      GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Manual runs release the default branch only
+        if: github.event_name == 'workflow_dispatch' && github.ref_name != github.event.repository.default_branch
+        run: |
+          echo "Run this from ${{ github.event.repository.default_branch }}, not $GITHUB_REF_NAME." >&2
+          exit 1
+
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
 
-      - name: Unit tests
-        run: python -m unittest discover -s tests
-
-      - name: Tag matches plugin version
+      - name: Version and tag
         run: |
           version=$(python -c "import re,pathlib;print(re.search(r'__version__ = \"([^\"]+)\"', pathlib.Path('src/orca_bambuddy/orca_adapter.py').read_text()).group(1))")
-          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "OrcaCloud needs an X.Y.Z version, got $version"; exit 1; }
-          test "v$version" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME does not match __version__ $version"; exit 1; }
+          echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "OrcaCloud needs an X.Y.Z version, got $version" >&2; exit 1; }
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            tag="v$version"
+          else
+            tag="$GITHUB_REF_NAME"
+            test "v$version" = "$tag" || { echo "Tag $tag does not match __version__ $version" >&2; exit 1; }
+          fi
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+          echo "Releasing $tag"
+
+      - name: Release not done yet
+        id: existing
+        if: github.event_name != 'release'
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+              echo "$TAG is already released. Raise __version__ in src/orca_bambuddy/orca_adapter.py first." >&2
+              exit 1
+            fi
+            echo "Release $TAG exists; the run for the published release handles it."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          elif [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && git ls-remote --exit-code --tags origin "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG exists without a release. Push it again or publish its release instead." >&2
+            exit 1
+          fi
+
+      - name: Unit tests
+        if: steps.existing.outputs.skip != 'true'
+        run: python -m unittest discover -s tests
 
       - name: Build wheel
+        if: steps.existing.outputs.skip != 'true'
         run: python tools/build_wheel.py
 
-      - name: Attach wheel to the GitHub release
+      - name: Create the GitHub release
+        if: steps.existing.outputs.skip != 'true' && github.event_name != 'release'
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: gh release upload "$GITHUB_REF_NAME" $PLUGIN_FILES --clobber --repo "$GITHUB_REPOSITORY"
+          NOTES: ${{ inputs.notes }}
+        run: |
+          args=(--title "$TAG" --repo "$GITHUB_REPOSITORY")
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
+            args+=(--target "$GITHUB_SHA")  # creates the tag on the commit that was tested
+          else
+            args+=(--verify-tag)
+          fi
+          if [ -n "${NOTES:-}" ]; then args+=(--notes "$NOTES"); else args+=(--generate-notes); fi
+          gh release create "$TAG" "${args[@]}"
+
+      - name: Attach wheel to the GitHub release
+        if: steps.existing.outputs.skip != 'true'
+        run: gh release upload "$TAG" $PLUGIN_FILES --clobber --repo "$GITHUB_REPOSITORY"
 
       - name: Publish release to OrcaCloud
-        if: vars.ORCACLOUD_PUBLISH == 'true'
+        if: steps.existing.outputs.skip != 'true' && vars.ORCACLOUD_PUBLISH == 'true'
         run: |
           set -euo pipefail
           oidc_token="$(curl -sS -H "Authorization: Bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
             "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=orcacloud" | jq -r .value)"
-          version="${GITHUB_REF_NAME#v}"
-          changelog="$(jq -r '.release.body // "" | .[0:4000]' "$GITHUB_EVENT_PATH")"  # characters, not bytes
+          version="${TAG#v}"
+          # The release notes, also for a release this run created: characters, not bytes.
+          changelog="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json body -q '.body // "" | .[0:4000]')"
           metadata="$(jq -cn --arg version "$version" --arg changelog "$changelog" \
             '{version: $version} + (if $changelog == "" then {} else {changelog: $changelog} end)')"
           # --form-string, not -F: -F reads ";" in the value as the start of ";type=" options

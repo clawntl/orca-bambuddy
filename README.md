@@ -11,9 +11,20 @@ server, and watch your printers without leaving the slicer.
 - **Your Bambuddy printers in OrcaSlicer**: they appear in the Device tab and the print dialog,
   with live state, temperatures, progress, layers, AMS slots and the live camera. OrcaSlicer maps
   filaments to AMS slots and warns when the plate was sliced for a different printer model.
-- **A Bambuddy tab**: every printer at a glance (online/offline, state, job, progress, layer,
-  remaining time, errors), a camera snapshot, a connection test, settings, and the sends of this
-  session.
+- **A Bambuddy tab** in OrcaSlicer's colours with Bambuddy's green, in four pages:
+  - **Printers**: a card per printer with state, job, progress, layer, remaining time, the loaded
+    filaments (AMS slots and external spool, named after the Bambuddy preset of the slot),
+    temperatures, errors, a camera snapshot, **Plate is clear** when Bambuddy waits for it, and the
+    smart plug with its power use and an on/off switch. Below, the sends of this session.
+  - **Queue**: the active queue with plate pictures; start, cancel, stop, reorder, move a job to
+    another printer of its model, resume a held queue. **History** (Bambuddy 1.3) with
+    **Print again**.
+  - **Send**: send an exported sliced file, with library folder, cost centre and power off.
+  - **Setup**: connection, send defaults, the Bambuddy printer presets, the filament export.
+- **Bambuddy's own web interface in a Device (Web) tab** next to the Device tab, as OrcaSlicer
+  shows Mainsail for a Klipper printer, while one of the plugin's printer presets is selected.
+- **Send choices**: library folder, cost centre (when Bambuddy's billing is on) and *switch the
+  printer off when done* (printers with a smart plug), in the Print/Send dialog and the Send page.
 - **Notifications** when a job is queued, starts, finishes its first layer, or fails.
 
 Works on your LAN or VPN with just a URL and an API key. Bambuddy behind Cloudflare Zero Trust
@@ -107,9 +118,13 @@ and tick only:
 | **Read Status** | list printers, show their status, follow queued jobs, the camera |
 | **Manage Queue** | Print now and Add to queue |
 | **Manage Library** | upload the sliced file |
+| **Control Printer** (optional) | **Plate is clear** and the smart plug switch in the Bambuddy tab |
 
-Leave everything else, including **Control Printer**, unticked. You can also limit the key to
-some printers. Copy the key: Bambuddy shows it only once.
+Leave everything else unticked. Without **Control Printer** those two controls are hidden. You can
+also limit the key to some printers. Copy the key: Bambuddy shows it only once. What a key may do
+in the queue follows Bambuddy's rules for its owner: reordering and resuming the queue need
+permission for every item (an administrator's key), starting, cancelling and moving need it for
+the item (your own items, or every item).
 
 If authentication is turned off in Bambuddy, the plugin works without a key. Test connection
 will point this out.
@@ -186,6 +201,9 @@ Either enter the certificate (PEM) in **CA file**, or untick **Verify the server
 | Timeout (s) | 15 | per request; uploads allow 120 s between chunks |
 | Upload limit (MB) | 0 | 0 = no limit, or 100 MB when Cloudflare is in front |
 | Status refresh (s) | 5 | how often the Bambuddy tab refreshes while it is visible |
+| Library folder | top level | where uploads go (Setup > Send defaults) |
+| Cost centre | none | preselected when Bambuddy's billing is on; without one, the plugin asks |
+| Power | off | preselect *switch the printer off when done* for printers with a smart plug |
 
 The same settings are in **Plugins > orca-bambuddy > Config** (select *Bambuddy printer agent*).
 
@@ -232,6 +250,34 @@ Then:
 The **Send** entry of the Print button's menu ("send to printer storage") works the same way, with
 **Add to queue** preselected.
 
+The same dialog offers the **library folder**, the **cost centre** when Bambuddy's billing is on,
+and **Switch the printer off when the print is done** when Bambuddy has a smart plug for the
+printer. With *Don't ask again* these choices become the defaults (Setup > Send defaults). With
+billing on and no default cost centre, the dialog is shown anyway: Bambuddy refuses a print
+without one.
+
+### Bambuddy presets for every nozzle size, with Device (Web)
+
+OrcaSlicer's nozzle size switch (next to the printer preset) looks for a preset named like the
+current one with the new size. From a single hand-made Bambuddy preset it falls back to the system
+preset of the new size, which has no Bambuddy agent. In the Bambuddy tab, **Setup > OrcaSlicer's
+Print and Send buttons > Create or update presets** writes one user preset per nozzle size for the
+models of your Bambuddy printers, for example *Bambu Lab P1S 0.4 nozzle - Bambuddy* and *Bambu Lab
+P1S 0.6 nozzle - Bambuddy*. Each inherits the system preset and sets only the Printer Agent and the
+printer's web interface.
+
+That web interface adds a **Device (Web)** tab next to the Device tab, with Bambuddy itself in
+OrcaSlicer's plain web view, the one a Klipper printer shows Mainsail in: Bambuddy looks as in a
+browser (sign in there once; it remembers you). The presets turn on *Use 3rd-party print host* and
+set Bambuddy's address as the device UI, which is what makes OrcaSlicer show that tab for a Bambu
+printer; the print host address and its API key stay empty, so Print and Send still go through the
+Bambuddy agent, and the Device tab, the AMS and filament sync work as before.
+
+OrcaSlicer loads the presets at its next start; then select one of them. Presets the plugin wrote
+earlier, or for another Bambuddy address, show **Update**; the same button rewrites them. **Remove
+the plugin's presets** deletes the ones the plugin wrote, except those you changed since (a preset
+you save in OrcaSlicer counts as changed and is never touched).
+
 Print options from OrcaSlicer's dialog (bed levelling, flow and vibration calibration, timelapse,
 layer inspection, AMS mapping) are passed to Bambuddy's queue. When the printer is offline or busy,
 OrcaSlicer cannot see its AMS, so Bambuddy maps the filaments when it starts the job.
@@ -253,8 +299,31 @@ OrcaSlicer cannot see its AMS, so Bambuddy maps the filaments when it starts the
   (`http://127.0.0.1:<random port>/...`, reachable only from this computer) and forwards the
   stream from Bambuddy. When the camera fails, OrcaSlicer shows *Video Stopped* and the plugin
   posts one notification with the reason. Stopping the video ends the stream in Bambuddy too.
-- **Bambuddy tab**: all printers. Click a printer for a camera snapshot (**Refresh camera** for a
-  new one). The tab polls only while it is visible.
+- **Bambuddy tab, Printers**: all printers as cards. Click one for a camera snapshot (**Refresh
+  camera** for a new one, click the picture to enlarge it). The tab polls only while it is
+  visible.
+- **Device (Web) tab**: Bambuddy itself, next to the Device tab, while one of the plugin's
+  presets is selected (see [Bambuddy presets for every nozzle
+  size](#bambuddy-presets-for-every-nozzle-size-with-device-web)).
+  OrcaSlicer restyles any page a plugin's own tab opens (its buttons, colours and a smaller
+  font), which is why Bambuddy is shown there and not in a tab of the plugin.
+
+## The print queue
+
+The **Queue** page of the Bambuddy tab shows what is printing and what waits, in Bambuddy's order,
+with the plate picture, printer, time, filament and who queued it. Depending on the API key:
+
+- **Start** a job that waits for a manual start; **Cancel** a waiting job; **Stop print** a running
+  one. Cancel and Stop ask for a second click.
+- **Move up / down** (administrator keys): saved only if the queue did not change meanwhile.
+  Copies of a batch stay together.
+- **Move to...** another printer of the model the plate was sliced for, or to *any* printer of
+  that model. The slot mapping is cleared and the job waits for a manual start, so nothing starts
+  unseen on another printer.
+- **Resume queue** for jobs held by *only if the previous print succeeded*.
+- **History** (Bambuddy 1.3 and later): finished, failed, skipped and cancelled jobs.
+  **Print again** queues a failed or cancelled job anew with its options, waiting for a manual
+  start.
 - **Notifications** after a send: *queued* (or *waiting for a manual start*), *started printing*,
   *first layer finished*, and errors (failed or cancelled job, printer HMS errors). The plugin
   follows each job for up to 24 hours while OrcaSlicer is open.
@@ -318,15 +387,15 @@ If you prefer not to enable the experimental printer agents:
 
 1. Slice and use **File > Export > Export plate sliced file** (or **Export all plates sliced
    file**) into your export folder (default `~/Downloads`).
-2. In the **Bambuddy** tab expand **Send a sliced file**, pick the export, or enter its path, and
-   press **Load**.
+2. In the **Bambuddy** tab open **Send**, pick the export, or enter its path, and press **Load**.
 3. The plugin reads which printer the file was sliced for and preselects the best Bambuddy
    printer: the one you used last with this printer preset, else the only matching printer, else
    an idle one. If several printers of that model are busy, it offers **Any X1C (first free)**,
    which uses Bambuddy's "any printer of this model" targeting. A printer of the wrong model is
    blocked; an offline one gives a warning.
 4. Choose the action, and for files with several plates either one plate or **All plates** (one
-   queue item per plate). Press **Send**.
+   queue item per plate). Where Bambuddy has them, choose the library folder, the cost centre and
+   whether to switch the printer off when done. Press **Send to Bambuddy**.
 
 ## Troubleshooting
 
@@ -352,6 +421,8 @@ If you prefer not to enable the experimental printer agents:
 | This printer preset has a print host set … | clear the print host of the printer preset, then select the printer from the Bambuddy list in the Device tab |
 | OrcaSlicer selected this printer preset before the Bambuddy printer agent was ready … | OrcaSlicer 2.5.0-alpha: select another printer preset and then the Bambuddy one again |
 | Bambuddy no longer has this printer | the printer was deleted or deactivated in Bambuddy; select another one |
+| Sync: *… is connected, but no filament system … was found on it* | Bambuddy has no AMS data for the printer. An offline printer keeps its last AMS in Bambuddy only until Bambuddy restarts: switch the printer on, wait until Bambuddy shows it online, and sync again |
+| *Your connection isn't private* (`NET::ERR_CERT_AUTHORITY_INVALID`) in Device (Web) | Bambuddy's HTTPS certificate comes from your own certificate authority. The plugin trusts it through **CA file** (or with certificate checks off), but OrcaSlicer's web views use the operating system's store. Import the CA certificate into Windows' *Trusted Root Certification Authorities* (Current User), or the macOS keychain, and restart OrcaSlicer |
 | The plugin may not read *file* … audit permission required | OrcaSlicer 2.5.0-beta or later refused a file read. For Print/Send, update the plugin and restart. For a file picked in the Bambuddy tab outside the export folder, answer Yes to OrcaSlicer's prompt and send again |
 
 The plugin logs to OrcaSlicer's Python log, `<data dir>/log/python_*.log`, with lines starting
@@ -383,8 +454,9 @@ saved API key**.
   is in one file (`orca_adapter.py`).
 - **Access code prompt.** OrcaSlicer asks for an access code the first time each printer is
   selected. Any value works.
-- **No printer control yet.** Pause, resume, stop, temperatures, fans and AMS actions from the
-  Device tab are reported as not supported (phase 2).
+- **No printer control in the Device tab.** Pause, resume, stop, temperatures, fans and AMS
+  actions from the Device tab are reported as not supported (phase 2). The Bambuddy tab can stop a
+  queued print, confirm a cleared plate and switch a smart plug.
 - **Camera settings**: the buttons above the Device tab camera (recording, timelapse, resolution)
   send printer commands, which the plugin answers as not supported, like the other controls.
 - **"Any printer of this model"** is only available in *Send a sliced file*. OrcaSlicer's print
@@ -396,6 +468,11 @@ saved API key**.
 - **"Print all plates"** from OrcaSlicer's dialog should queue one item per plate, but it was not
   tested.
 - **H2C nozzle rack**: an H2C shows as a printer with two nozzles; the rack is not shown.
+- **Generated printer presets** are loaded at OrcaSlicer's next start; OrcaSlicer's plugin API
+  cannot reload user presets. The plugin finds the preset folder from your own presets; with none
+  saved yet and an account signed in, save any preset once.
+- **Queue history** needs Bambuddy 1.3; *Resume queue* for jobs sent to *any printer of a model*
+  too. On 1.2.5.7 the rest of the queue page works.
 - **Filament export**: the plugin knows the filament ids of OrcaSlicer's library as of the version
   it was built from (OrcaSlicer's plugin API does not expose them, and OrcaSlicer 2.5.3 installs
   its profiles packed). Filaments added to the library later are listed as not exported.
@@ -406,15 +483,13 @@ saved API key**.
 |---|---|
 | Push updates via Bambuddy's WebSocket (`/api/v1/ws`) instead of polling | `Service._run` polling loop, `refresh_status`, `agent_push_status` |
 | Print controls: pause, resume, stop | `Service.agent_command` (Bambu JSON → `POST /printers/{id}/print/pause` etc.; needs **Control Printer**) |
-| AMS and filament overview | `printer_view` / page; `bambu_dialect._ams` already converts AMS data |
-| Queue view in the Bambuddy tab | `GET /queue/`, new page section |
 | HMS errors in the Device tab | `bambu_dialect.push_status` (`hms` list) |
 | Fuller device emulation | `bambu_dialect.push_status` (more fields), `agent_command` |
 
 ## Development
 
 ```
-python3 -m unittest discover -s tests                       # 174 tests; no OrcaSlicer, no printers
+python3 -m unittest discover -s tests                       # 211 tests; no OrcaSlicer, no printers
 BAMBUDDY_TEST_URL=http://127.0.0.1:8000 BAMBUDDY_TEST_KEY=bb_... \
   python3 -m unittest discover -s tests -p 'test_live*'      # against a real Bambuddy
 python3 tools/build_wheel.py                                # writes dist/*.whl (standard library only)
@@ -423,7 +498,9 @@ python3 tools/update_filament_library.py <OrcaSlicer checkout>  # regenerate fil
 ```
 
 CI: `.github/workflows/build.yml` runs the unit tests on Python 3.10 to 3.13 and builds the
-wheel on every push and pull request (downloadable as the *orca-bambuddy-wheel* artifact).
+wheel on every branch push and pull request (downloadable as the *orca-bambuddy-wheel*
+artifact). A newer push to the same branch cancels the run still in progress. In a fork, turn on
+Actions once in the fork's **Actions** tab: GitHub runs no workflows of a fork until then.
 
 The wheel is always named `orca_bambuddy_any.whl`, without a version. OrcaSlicer keys a locally
 installed plugin by its file name, and that key labels the saved settings, the plugin's storage
@@ -455,12 +532,22 @@ Each release:
 
 1. Bump `__version__` in `src/orca_bambuddy/orca_adapter.py` (higher than the version on
    OrcaCloud) and push.
-2. Publish a GitHub release with the tag `v<version>` and release notes, either in the GitHub UI
-   or with `gh release create v0.2.0 --notes "..."`. Create it yourself: a release created by
-   another workflow does not start `release.yml`.
-3. `.github/workflows/release.yml` runs the tests, checks the tag against `__version__`, attaches
-   `orca_bambuddy_any.whl` to the GitHub release, and, with `ORCACLOUD_PUBLISH` set, uploads it to
-   OrcaCloud as the new version. The release notes become the OrcaCloud changelog.
+2. Start the release, one of three ways:
+   - **Actions > Release > Run workflow** on GitHub, on the default branch. It releases the
+     version in `__version__`: tags the branch's latest commit as `v<version>` and creates the
+     release. Type release notes in the form, or leave it empty for notes generated from the
+     pull requests and commits since the last release. It stops if that version is already
+     released.
+   - Push the tag: `git tag v0.6.0 && git push origin v0.6.0`. The release gets generated notes.
+   - Publish the release yourself, with your own notes, in the GitHub UI or with
+     `gh release create v0.6.0 --notes "..."`.
+
+   Each version is released once, whichever way.
+3. `.github/workflows/release.yml` runs the tests, checks the tag against `__version__`, creates
+   the release unless you published it, attaches `orca_bambuddy_any.whl` to it, and, with
+   `ORCACLOUD_PUBLISH` set, uploads it to OrcaCloud as the new version. The release notes become
+   the OrcaCloud changelog. A tag that does not match `__version__` fails before anything is
+   created.
 
 Without the GitHub connection, update the listing by hand: **Edit plugin**, replace the file,
 bump the version, add the changelog.
@@ -468,6 +555,13 @@ bump the version, add the changelog.
 Author: Jan Gnip.
 
 Layout: `bambuddy.py` (REST client), `matching.py`, `sliced3mf.py`, `bambu_dialect.py` (Bambuddy →
-Bambu device JSON), `service.py` (threads, sends, polling, agent logic), `ui.py` (pages), and
+Bambu device JSON), `service.py` (threads, sends, polling, agent logic), `control.py` (queue, plate
+and power controls), `printer_presets.py` (the "- Bambuddy" printer presets), `ui.py` (pages), and
 `orca_adapter.py` (the only module that imports OrcaSlicer's `orca` API). See [NOTES.md](NOTES.md)
 for the research behind it.
+
+## Credits
+
+The queue controls, the plate and smart plug controls, the cost centres, power off after the
+print and the per-nozzle printer presets were ported from **BamDock** (an MIT-licensed fork of
+this plugin, by "BamDock contributors") and reworked for this plugin. See [NOTICE](NOTICE).

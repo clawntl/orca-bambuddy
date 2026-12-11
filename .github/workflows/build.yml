@@ -1,11 +1,16 @@
 name: Build
 
-# Tests and the wheel artifact for every push and pull request. Releases: release.yml.
+# Tests and the wheel artifact for every branch push and pull request. Tags: release.yml.
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
   workflow_dispatch:
+
+concurrency:
+  # A newer push to the same branch or pull request replaces a run still in progress.
+  group: build-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:

@@ -49,6 +49,8 @@ def main() -> pathlib.Path:
     files[f"{DIST}.dist-info/METADATA"] = METADATA.encode()
     files[f"{DIST}.dist-info/WHEEL"] = WHEEL.encode()
     files[f"{DIST}.dist-info/top_level.txt"] = b"orca_bambuddy\n"
+    for name in ("LICENSE", "NOTICE"):
+        files[f"{DIST}.dist-info/licenses/{name}"] = (ROOT / name).read_bytes()
     record_name = f"{DIST}.dist-info/RECORD"
     record = "\n".join(record_line(n, d) for n, d in files.items()) + f"\n{record_name},,\n"
     out = ROOT / "dist" / "orca_bambuddy_any.whl"

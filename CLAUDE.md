@@ -47,8 +47,8 @@ User docs are in `README.md`; research, OrcaSlicer internals and the verificatio
   (`ghcr.io/maziggy/bambuddy:1.2.5.7`), not at a production instance.
 - Wheel: `python3 tools/build_wheel.py` writes `dist/orca_bambuddy_any.whl`. The file name
   carries no version on purpose: OrcaSlicer keys settings, storage and permissions by it.
-- Releases: `.github/workflows/release.yml` runs on a published GitHub release and publishes to
-  OrcaCloud.
+- Releases: `.github/workflows/release.yml` runs on a pushed `vX.Y.Z` tag (and creates the
+  release) or on a published GitHub release, and publishes to OrcaCloud.
 
 ## Testing in OrcaSlicer
 

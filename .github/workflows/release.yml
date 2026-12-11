@@ -6,9 +6,11 @@ name: Release
 # the plugin on OrcaCloud.
 #
 # Three ways to start it:
-# - Run workflow (Actions > Release > Run workflow, on the default branch): releases the
-#   version in __version__. It tags the branch's latest commit and creates the release, with
-#   the notes given or notes generated from the commits since the previous release.
+# - Run workflow (Actions > Release > Run workflow, on the default branch). Pick the step from
+#   the last release tag: patch, minor or major; the run writes that version to __version__,
+#   commits "Release X.Y.Z" to the branch and releases that commit. "current" releases
+#   __version__ as it is. The notes are the ones given, or generated from the commits since the
+#   previous release.
 # - Push a tag vX.Y.Z (git tag v0.6.0 && git push origin v0.6.0). The workflow creates the
 #   GitHub release, with generated notes.
 # - Publish a release yourself (GitHub UI or gh release create), with your own notes.
@@ -23,6 +25,11 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
+      bump:
+        description: "Version: the last release plus a patch, minor or major step, or current __version__"
+        type: choice
+        options: [patch, minor, major, current]
+        default: patch
       notes:
         description: "Release notes (empty: generated from the commits since the last release)"
         required: false
@@ -33,7 +40,7 @@ on:
     types: [published]
 
 permissions:
-  contents: write  # create the tag and release, attach the wheel
+  contents: write  # commit the version, create the tag and release, attach the wheel
   id-token: write  # OIDC token for OrcaCloud
 
 concurrency:
@@ -61,8 +68,29 @@ jobs:
           python-version: "3.12"
 
       - name: Version and tag
+        env:
+          BUMP: ${{ inputs.bump }}
         run: |
-          version=$(python -c "import re,pathlib;print(re.search(r'__version__ = \"([^\"]+)\"', pathlib.Path('src/orca_bambuddy/orca_adapter.py').read_text()).group(1))")
+          current=$(python -c "import re,pathlib;print(re.search(r'__version__ = \"([^\"]+)\"', pathlib.Path('src/orca_bambuddy/orca_adapter.py').read_text()).group(1))")
+          version="$current"
+          if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ] && [ "$BUMP" != "current" ]; then
+            last=$(git ls-remote --tags --refs origin | sed -n 's#.*refs/tags/v\([0-9]*\.[0-9]*\.[0-9]*\)$#\1#p' | sort -V | tail -n 1)
+            IFS=. read -r major minor patch <<< "${last:-0.0.0}"
+            case "$BUMP" in
+              patch) patch=$((patch + 1)) ;;
+              minor) minor=$((minor + 1)); patch=0 ;;
+              major) major=$((major + 1)); minor=0; patch=0 ;;
+              *) echo "Unknown step: $BUMP" >&2; exit 1 ;;
+            esac
+            version="$major.$minor.$patch"
+            echo "Last release: v${last:-none}; $BUMP step: $version"
+            # __version__ ahead of the last release means a version bumped by hand and not yet
+            # released: a smaller step would go backwards.
+            if [ "$version" != "$current" ] && [ "$(printf '%s\n%s\n' "$version" "$current" | sort -V | tail -n 1)" = "$current" ]; then
+              echo "__version__ is already $current, ahead of $version. Run with current to release it, or a bigger step." >&2
+              exit 1
+            fi
+          fi
           echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || { echo "OrcaCloud needs an X.Y.Z version, got $version" >&2; exit 1; }
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
             tag="v$version"
@@ -70,6 +98,7 @@ jobs:
             tag="$GITHUB_REF_NAME"
             test "v$version" = "$tag" || { echo "Tag $tag does not match __version__ $version" >&2; exit 1; }
           fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "TAG=$tag" >> "$GITHUB_ENV"
           echo "Releasing $tag"
 
@@ -89,6 +118,16 @@ jobs:
             exit 1
           fi
 
+      - name: Write the version
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          python - <<'PY'
+          import os, pathlib, re
+          p = pathlib.Path("src/orca_bambuddy/orca_adapter.py")
+          p.write_text(re.sub(r'__version__ = "[^"]+"', f'__version__ = "{os.environ["VERSION"]}"', p.read_text(), count=1))
+          PY
+          git diff --stat
+
       - name: Unit tests
         if: steps.existing.outputs.skip != 'true'
         run: python -m unittest discover -s tests
@@ -97,6 +136,20 @@ jobs:
         if: steps.existing.outputs.skip != 'true'
         run: python tools/build_wheel.py
 
+      - name: Commit the version
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          if git diff --quiet; then
+            echo "TARGET=$GITHUB_SHA" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -qam "Release $VERSION"
+          # Fails, and releases nothing, when the branch moved on since this run started.
+          git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"
+          echo "TARGET=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
       - name: Create the GitHub release
         if: steps.existing.outputs.skip != 'true' && github.event_name != 'release'
         env:
@@ -104,7 +157,7 @@ jobs:
         run: |
           args=(--title "$TAG" --repo "$GITHUB_REPOSITORY")
           if [ "$GITHUB_EVENT_NAME" = "workflow_dispatch" ]; then
-            args+=(--target "$GITHUB_SHA")  # creates the tag on the commit that was tested
+            args+=(--target "$TARGET")  # creates the tag on the commit that was tested
           else
             args+=(--verify-tag)
           fi
